@@ -1,0 +1,481 @@
+"""
+Diseno conceptual de un bioproceso para la produccion de L-asparaginasa
+recombinante en Escherichia coli BL21(DE3).
+
+Modelos resueltos:
+  1. Cinetica de crecimiento, consumo de sustrato y formacion de producto
+     (Monod + mantenimiento + Luedeking-Piret) en lote / lote alimentado /
+     induccion.
+  2. Balance de oxigeno: OUR, kLa requerido y flujo de aireacion.
+  3. Dimensionamiento del biorreactor de produccion (geometria, potencia,
+     transferencia de calor).
+  4. Rendimiento por etapa del tren de purificacion.
+
+Ejecutar:  python3 bioproceso_asnasa.py
+Salidas :  fig1_cinetica.png, fig2_oxigeno.png, fig3_biorreactor.png,
+           fig4_purificacion.png  +  tablas en consola.
+"""
+
+import numpy as np
+from scipy.integrate import solve_ivp
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle, FancyArrowPatch
+
+# ----------------------------------------------------------------------
+# Paleta y estilo
+# ----------------------------------------------------------------------
+SURF, INK, INK2, MUTED = "#fcfcfb", "#0b0b0b", "#52514e", "#898781"
+GRID, BASE = "#e1e0d9", "#c3c2b7"
+S1, S2, S3, S4 = "#2a78d6", "#eb6834", "#1baf7a", "#eda100"
+CRIT = "#d03b3b"
+
+plt.rcParams.update({
+    "figure.facecolor": SURF, "axes.facecolor": SURF,
+    "savefig.facecolor": SURF, "font.family": "DejaVu Sans",
+    "font.size": 10, "axes.edgecolor": BASE, "axes.labelcolor": INK2,
+    "xtick.color": MUTED, "ytick.color": MUTED, "text.color": INK,
+    "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.8,
+    "axes.axisbelow": True, "axes.spines.top": False,
+    "axes.spines.right": False, "legend.frameon": False,
+})
+
+
+def style(ax, title=None, ylab=None, xlab=None):
+    if title:
+        ax.set_title(title, color=INK, fontsize=11.5, fontweight="bold", loc="left", pad=8)
+    if ylab:
+        ax.set_ylabel(ylab)
+    if xlab:
+        ax.set_xlabel(xlab)
+    return ax
+
+
+# ======================================================================
+# 1. PARAMETROS CINETICOS
+# ======================================================================
+P = dict(
+    mu_max_37=0.55,     # h-1, E. coli, medio definido, 37 C
+    mu_max_28=0.25,     # h-1, tras bajar a 28 C para la induccion
+    Ks=0.05,            # g L-1
+    Yxs=0.50,           # g biomasa / g glucosa
+    ms=0.040,           # g glucosa / (g biomasa . h)
+    Yxo=1.20,           # g biomasa / g O2  (de la estequiometria, Parte 1)
+    mo=0.045,           # g O2 / (g biomasa . h)
+    Sf=600.0,           # g L-1, glucosa en la solucion de alimentacion
+    mu_set=0.15,        # h-1, consigna en lote alimentado
+    mu_ind=0.08,        # h-1, consigna tras la induccion
+    alpha=60.0,         # U / g biomasa      (asociado al crecimiento)
+    beta=140.0,         # U / (g biomasa . h)(no asociado al crecimiento)
+    X0=0.50,            # g L-1, tras inocular al 5 % v/v con semilla a 10 g/L
+    S0=25.0,            # g L-1
+    V0=7000.0,          # L, volumen al inicio del lote
+    X_ind=65.0,         # g L-1, biomasa objetivo para inducir
+    t_ind=5.0,          # h de induccion
+)
+
+
+def mu_of(S, mu_max, Ks):
+    return mu_max * S / (Ks + S)
+
+
+def rhs(t, y, phase, p):
+    """y = [V, Xv, Sv, Pv]  (L, g, g, U)."""
+    V, Xv, Sv, Pv = y
+    S = max(Sv / V, 0.0)
+    if phase == "lote":
+        mu_max, F, prod = p["mu_max_37"], 0.0, False
+    elif phase == "alimentado":
+        mu_max, prod = p["mu_max_37"], False
+        F = (p["mu_set"] / p["Yxs"] + p["ms"]) * Xv / p["Sf"]
+    else:                                   # induccion
+        mu_max, prod = p["mu_max_28"], True
+        F = (p["mu_ind"] / p["Yxs"] + p["ms"]) * Xv / p["Sf"]
+    mu = mu_of(S, mu_max, p["Ks"])
+    dXv = mu * Xv
+    dSv = F * p["Sf"] - (mu / p["Yxs"] + p["ms"]) * Xv
+    dPv = (p["alpha"] * mu + p["beta"]) * Xv if prod else 0.0
+    return [F, dXv, dSv, dPv]
+
+
+def sustrato_agotado(t, y, phase, p):
+    return y[2] / y[0] - 0.05
+sustrato_agotado.terminal, sustrato_agotado.direction = True, -1
+
+
+def biomasa_objetivo(t, y, phase, p):
+    return y[1] / y[0] - P["X_ind"]
+biomasa_objetivo.terminal, biomasa_objetivo.direction = True, 1
+
+
+def simular(p):
+    y0 = [p["V0"], p["X0"] * p["V0"], p["S0"] * p["V0"], 0.0]
+    T, Y, fases = [], [], []
+
+    s1 = solve_ivp(rhs, (0, 30), y0, args=("lote", p), events=sustrato_agotado,
+                   max_step=0.05, rtol=1e-8, atol=1e-8, dense_output=True)
+    T.append(s1.t); Y.append(s1.y); fases.append(("Lote", s1.t[0], s1.t[-1]))
+
+    y1 = s1.y[:, -1]
+    s2 = solve_ivp(rhs, (s1.t[-1], s1.t[-1] + 40), y1, args=("alimentado", p),
+                   events=biomasa_objetivo, max_step=0.05, rtol=1e-8, atol=1e-8)
+    T.append(s2.t); Y.append(s2.y); fases.append(("Lote alimentado", s2.t[0], s2.t[-1]))
+
+    y2 = s2.y[:, -1]
+    s3 = solve_ivp(rhs, (s2.t[-1], s2.t[-1] + p["t_ind"]), y2, args=("induccion", p),
+                   max_step=0.05, rtol=1e-8, atol=1e-8)
+    T.append(s3.t); Y.append(s3.y); fases.append(("Induccion", s3.t[0], s3.t[-1]))
+
+    t = np.concatenate(T)
+    V, Xv, Sv, Pv = np.concatenate(Y, axis=1)
+    X, S, Pu = Xv / V, Sv / V, Pv / V
+    mu_max = np.where(t < fases[2][1], p["mu_max_37"], p["mu_max_28"])
+    mu = mu_of(np.maximum(S, 0), mu_max, p["Ks"])
+    return dict(t=t, V=V, X=X, S=np.maximum(S, 0), Pu=Pu, Xv=Xv, Pv=Pv, mu=mu, fases=fases)
+
+
+r = simular(P)
+tf = r["t"][-1]
+
+print("=" * 78)
+print("1. CINETICA  (biorreactor de produccion)")
+print("=" * 78)
+for nombre, ta, tb in r["fases"]:
+    i = np.argmin(np.abs(r["t"] - tb))
+    print(f"  {nombre:<18s} t = {ta:5.2f} -> {tb:5.2f} h | "
+          f"X = {r['X'][i]:6.2f} g/L | V = {r['V'][i]:7.0f} L | "
+          f"Act = {r['Pu'][i]:9.0f} U/L")
+print(f"\n  Duracion total del lote        : {tf:.2f} h")
+print(f"  Volumen final                  : {r['V'][-1]:.0f} L")
+print(f"  Biomasa final                  : {r['X'][-1]:.1f} g DCW/L  "
+      f"({r['Xv'][-1]/1000:.0f} kg)")
+print(f"  Actividad volumetrica final    : {r['Pu'][-1]:,.0f} U/L")
+print(f"  Actividad total cosechada      : {r['Pv'][-1]:.3e} U")
+print(f"  Productividad volumetrica      : {r['Pu'][-1]/tf:,.0f} U/(L.h)")
+print(f"  Rendimiento producto/biomasa   : {r['Pv'][-1]/r['Xv'][-1]:,.0f} U/g DCW")
+glu_tot = (r["V"][-1] - P["V0"]) * P["Sf"] + P["S0"] * P["V0"]
+print(f"  Glucosa total consumida        : {glu_tot/1000:.0f} kg")
+print(f"  Rendimiento producto/sustrato  : {r['Pv'][-1]/glu_tot:,.0f} U/g glucosa")
+
+# ======================================================================
+# 2. BALANCE DE OXIGENO Y AIREACION
+# ======================================================================
+OUR = (r["mu"] / P["Yxo"] + P["mo"]) * r["X"]          # g O2 L-1 h-1
+OUR_mol = OUR / 32 * 1000                              # mmol L-1 h-1
+OTR_tot = OUR * r["V"] / 32                            # mol O2 h-1
+
+C_sat_aire = 6.9e-3      # g L-1, O2 en medio salino a 37 C, aire, 1 atm
+CL = 0.30 * C_sat_aire   # consigna de OD = 30 % de saturacion con aire
+y_enr, P_abs = 0.40, 2.0 # 40 % O2 en el gas, 2.0 bar absolutos
+C_sat_enr = C_sat_aire * (y_enr * P_abs) / 0.21
+
+kLa_aire = OUR / (C_sat_aire - CL)
+kLa_enr = OUR / (C_sat_enr - CL)
+KLA_MAX = 700.0          # h-1, limite practico en tanque agitado industrial
+
+eta_O2 = 0.35            # fraccion del O2 del gas que se transfiere
+n_gas = OTR_tot / (y_enr * eta_O2)        # mol gas h-1
+Q_gas = n_gas * 22.414 / 1000             # Nm3 h-1
+vvm = Q_gas * 1000 / 60 / r["V"]
+
+i_pk = int(np.argmax(OUR))
+print("\n" + "=" * 78)
+print("2. BALANCE DE OXIGENO Y AIREACION")
+print("=" * 78)
+print(f"  OUR maxima                     : {OUR[i_pk]:.2f} g O2/(L.h) = "
+      f"{OUR_mol[i_pk]:.0f} mmol/(L.h)  (t = {r['t'][i_pk]:.1f} h)")
+print(f"  O2 total transferido por lote  : {np.trapezoid(OUR*r['V'], r['t'])/1000:.0f} kg")
+print(f"  C* con aire, 1 atm, 37 C       : {C_sat_aire*1000:.1f} mg/L")
+print(f"  C* con {y_enr*100:.0f} % O2 a {P_abs:.1f} bar     : {C_sat_enr*1000:.1f} mg/L")
+print(f"  kLa requerido (aire, 1 atm)    : {kLa_aire[i_pk]:,.0f} h-1  "
+      f"-> {'INVIABLE' if kLa_aire[i_pk] > KLA_MAX else 'viable'} "
+      f"(limite practico {KLA_MAX:.0f} h-1)")
+print(f"  kLa requerido (gas enriquecido): {kLa_enr[i_pk]:,.0f} h-1  "
+      f"-> {'INVIABLE' if kLa_enr[i_pk] > KLA_MAX else 'viable'}")
+print(f"  Caudal de gas maximo           : {Q_gas[i_pk]:.0f} Nm3/h = "
+      f"{Q_gas[i_pk]/60:.2f} Nm3/min  ({vvm[i_pk]:.2f} vvm)")
+print(f"  Gas total por lote             : {np.trapezoid(Q_gas, r['t']):.0f} Nm3")
+
+# ======================================================================
+# 3. DISENO DEL BIORREACTOR
+# ======================================================================
+V_trab = r["V"][-1] / 1000.0        # m3
+f_llenado = 0.70
+V_nom = V_trab / f_llenado
+HD = 2.0
+D = (4 * V_trab / (np.pi * HD)) ** (1 / 3)
+HL = HD * D
+H_tot = ((4 * V_nom) / (np.pi * D**2))
+A_sec = np.pi * D**2 / 4
+Di = 0.35 * D                        # Rushton, Di/D = 1/3 a 0.4
+n_imp = 3
+
+vs = (Q_gas[i_pk] / 3600) / A_sec    # m/s, velocidad superficial del gas
+kLa_s = kLa_enr[i_pk] / 3600         # s-1
+# Van't Riet, medio no coalescente: kLa = 0.002 (P/V)^0.7 vs^0.2
+PV_g = (kLa_s / (0.002 * vs**0.2)) ** (1 / 0.7)   # W m-3, potencia gaseada
+P_g = PV_g * V_trab
+P_ug = P_g / 0.50                     # relacion Pg/P0 tipica ~ 0.5
+rho = 1000.0
+Np_tot = 5.0 * n_imp * 0.80           # 3 Rushton, interaccion ~ 80 %
+N = (P_ug / (Np_tot * rho * Di**5)) ** (1 / 3)
+v_tip = np.pi * Di * N
+
+dH_O2 = 460e3                         # J / mol O2
+Q_met = OTR_tot[i_pk] * dH_O2 / 3600  # W
+Q_agit = P_g
+Q_tot = Q_met + Q_agit
+U_ch, dT = 500.0, 27.0
+A_ch = np.pi * D * HL
+Q_ch = U_ch * A_ch * dT
+A_serp = max(0.0, (Q_tot - Q_ch) / (900.0 * dT))
+
+print("\n" + "=" * 78)
+print("3. DISENO DEL BIORREACTOR DE PRODUCCION")
+print("=" * 78)
+print(f"  Volumen de trabajo             : {V_trab:.2f} m3 ({V_trab*1000:.0f} L)")
+print(f"  Volumen nominal (70 % llenado) : {V_nom:.2f} m3")
+print(f"  Diametro interno  D            : {D:.2f} m")
+print(f"  Altura de liquido HL (HL/D = 2): {HL:.2f} m")
+print(f"  Altura total del tanque        : {H_tot:.2f} m")
+print(f"  Impulsores                     : {n_imp} turbinas Rushton, Di = {Di:.2f} m")
+print(f"  Velocidad de agitacion N       : {N*60:.0f} rpm")
+print(f"  Velocidad en punta de alabe    : {v_tip:.2f} m/s")
+print(f"  Potencia gaseada Pg            : {P_g/1000:.1f} kW ({PV_g/1000:.2f} kW/m3)")
+print(f"  Potencia no gaseada P0 (motor) : {P_ug/1000:.1f} kW")
+print(f"  Velocidad superficial del gas  : {vs*100:.2f} cm/s")
+print(f"  Calor metabolico pico          : {Q_met/1000:.0f} kW")
+print(f"  Calor por agitacion            : {Q_agit/1000:.1f} kW")
+print(f"  Carga termica total            : {Q_tot/1000:.0f} kW")
+print(f"  Area de chaqueta disponible    : {A_ch:.1f} m2 -> {Q_ch/1000:.0f} kW")
+print(f"  Area de serpentin adicional    : {A_serp:.1f} m2")
+
+# ======================================================================
+# 4. COSECHA, PURIFICACION Y RENDIMIENTOS
+# ======================================================================
+U_total = r["Pv"][-1]
+prot_tot_g = r["Xv"][-1] * 0.55 * 0.80   # 55 % proteina del DCW, 80 % extraible
+etapas = [
+    ("Caldo de cosecha",                    1.000, 1.000),
+    ("Centrifugacion de discos",            0.950, 0.980),
+    ("Homogeneizacion a alta presion",      0.900, 1.000),
+    ("Clarificacion y filtracion",          0.920, 0.880),
+    ("Intercambio anionico (Q)",            0.850, 0.0600),
+    ("Interaccion hidrofobica (HIC)",       0.880, 0.0070),
+    ("Filtracion en gel (pulido)",          0.900, 0.0035),
+    ("UF/DF y filtracion esteril",          0.950, 0.0033),
+    ("Liofilizacion",                       0.970, 0.0032),
+]
+filas, U, prot, acum = [], U_total, prot_tot_g * 1000, 1.0
+for nombre, y_et, f_prot in etapas:
+    if nombre != "Caldo de cosecha":
+        U *= y_et
+        acum *= y_et
+    prot_et = prot_tot_g * 1000 * f_prot
+    AE = U / prot_et
+    filas.append((nombre, U, prot_et, AE, y_et * 100, acum * 100, AE))
+AE0 = filas[0][3]
+filas = [(n, u, p_, ae, ye, ac, ae / AE0) for (n, u, p_, ae, ye, ac, _) in filas]
+
+print("\n" + "=" * 78)
+print("4. TREN DE PURIFICACION")
+print("=" * 78)
+print(f"{'Etapa':<34s}{'Act. tot (U)':>14s}{'Prot (mg)':>12s}"
+      f"{'AE (U/mg)':>11s}{'R et %':>8s}{'R ac %':>8s}{'FP':>7s}")
+for n, u, p_, ae, ye, ac, fp in filas:
+    print(f"{n:<34s}{u:>14.3e}{p_:>12.3e}{ae:>11.1f}{ye:>8.1f}{ac:>8.1f}{fp:>7.1f}")
+
+U_final, R_global = filas[-1][1], filas[-1][5]
+U_vial = 10000
+viales = U_final / U_vial
+dosis_U = 6000 * 25          # 6 000 U/m2 x 25 dosis, BSA = 1 m2
+print(f"\n  Rendimiento global             : {R_global:.1f} %")
+print(f"  Actividad especifica final     : {filas[-1][3]:.0f} U/mg "
+      f"(factor de purificacion {filas[-1][6]:.1f}x)")
+print(f"  Actividad recuperada           : {U_final:.3e} U")
+print(f"  Viales de {U_vial:,} U por lote    : {viales:,.0f}")
+print(f"  Tratamientos completos / lote  : {U_final/dosis_U:,.0f} "
+      f"(25 dosis de 6 000 U/m2, BSA = 1 m2)")
+
+# ======================================================================
+# FIGURA 1 -- CINETICA
+# ======================================================================
+fig, axs = plt.subplots(3, 1, figsize=(9.2, 8.4), sharex=True)
+bandas = [(a, b) for _, a, b in r["fases"]]
+etiq = [n for n, _, _ in r["fases"]]
+for ax in axs:
+    for k, (a, b) in enumerate(bandas):
+        if k % 2 == 1:
+            ax.axvspan(a, b, color=GRID, alpha=0.45, lw=0)
+    for a, b in bandas[1:]:
+        ax.axvline(a, color=BASE, lw=1, ls=(0, (4, 3)))
+
+axs[0].plot(r["t"], r["X"], color=S1, lw=2)
+style(axs[0], "Biomasa", "X  (g DCW/L)")
+axs[0].annotate(f"{r['X'][-1]:.0f} g/L", (r["t"][-1], r["X"][-1]),
+                xytext=(-16, 14), textcoords="offset points",
+                ha="right", va="bottom", color=S1, fontweight="bold")
+for (a, b), nm in zip(bandas, etiq):
+    axs[0].text((a + b) / 2, axs[0].get_ylim()[1] * 0.97, nm, ha="center",
+                va="top", color=INK2, fontsize=9.5)
+
+axs[1].plot(r["t"], r["S"], color=S2, lw=2)
+style(axs[1], "Glucosa residual", "S  (g/L)")
+axs[1].set_yscale("symlog", linthresh=0.05)
+axs[1].annotate("agotamiento:\ninicia la alimentacion",
+                (bandas[1][0], 0.05), xytext=(14, 52),
+                textcoords="offset points", color=INK2, fontsize=9,
+                arrowprops=dict(arrowstyle="-", color=BASE, lw=1))
+
+axs[2].plot(r["t"], r["Pu"] / 1000, color=S3, lw=2)
+style(axs[2], "Actividad de L-asparaginasa", "P  (10$^3$ U/L)", "Tiempo  (h)")
+axs[2].annotate(f"{r['Pu'][-1]/1000:.1f}" + r"$\times$10$^3$ U/L",
+                (r["t"][-1], r["Pu"][-1] / 1000), xytext=(-18, -26),
+                textcoords="offset points", ha="right", va="top",
+                color=S3, fontweight="bold")
+fig.suptitle("La actividad solo aparece tras la induccion, con la biomasa ya en "
+             f"{P['X_ind']:.0f} g/L",
+             x=0.013, y=0.985, ha="left", fontsize=13.5, fontweight="bold", color=INK)
+fig.text(0.013, 0.952, "Simulacion del biorreactor de produccion de 10 m$^3$: "
+         "Monod con mantenimiento y cinetica de Luedeking-Piret",
+         ha="left", fontsize=10, color=INK2)
+fig.tight_layout(rect=[0, 0, 1, 0.94])
+fig.savefig("fig1_cinetica.png", dpi=200)
+plt.close(fig)
+
+# ======================================================================
+# FIGURA 2 -- OXIGENO
+# ======================================================================
+fig, axs = plt.subplots(2, 1, figsize=(9.2, 6.8), sharex=True)
+axs[0].plot(r["t"], OUR_mol, color=S1, lw=2)
+style(axs[0], "Velocidad de consumo de oxigeno", "OUR  (mmol O$_2$/(L$\\cdot$h))")
+axs[0].annotate(f"pico {OUR_mol[i_pk]:.0f} mmol/(L$\\cdot$h)",
+                (r["t"][i_pk], OUR_mol[i_pk]), xytext=(-10, -6),
+                textcoords="offset points", ha="right", color=S1, fontweight="bold")
+
+axs[1].plot(r["t"], kLa_aire, color=S2, lw=2, label="Aire, 1 atm")
+axs[1].plot(r["t"], kLa_enr, color=S1, lw=2, label="40 % O$_2$, 2 bar")
+axs[1].axhline(KLA_MAX, color=CRIT, lw=1.6, ls=(0, (5, 3)))
+axs[1].text(0.4, KLA_MAX * 0.70, f"limite practico del tanque agitado  ({KLA_MAX:.0f} h$^{{-1}}$)",
+            color=CRIT, fontsize=9.5, va="top")
+axs[1].set_yscale("log")
+style(axs[1], "kLa requerido para sostener esa demanda",
+      "kLa  (h$^{-1}$)", "Tiempo  (h)")
+axs[1].annotate(f"{kLa_aire[i_pk]:,.0f} h$^{{-1}}$", (r["t"][i_pk], kLa_aire[i_pk]),
+                xytext=(-10, 2), textcoords="offset points", ha="right",
+                color=S2, fontweight="bold")
+axs[1].annotate(f"{kLa_enr[i_pk]:,.0f} h$^{{-1}}$", (r["t"][i_pk], kLa_enr[i_pk]),
+                xytext=(-10, -16), textcoords="offset points", ha="right",
+                color=S1, fontweight="bold")
+axs[1].legend(loc="upper left", fontsize=9.5)
+for ax in axs:
+    for k, (a, b) in enumerate(bandas):
+        if k % 2 == 1:
+            ax.axvspan(a, b, color=GRID, alpha=0.45, lw=0)
+fig.suptitle("Con aire a 1 atm el lote es inviable: el kLa pico queda fuera de alcance",
+             x=0.013, y=0.985, ha="left", fontsize=13.5, fontweight="bold", color=INK)
+fig.text(0.013, 0.945, "Enriquecer el gas a 40 % O$_2$ y operar a 2 bar absolutos "
+         "lleva el requerimiento al rango alcanzable", ha="left", fontsize=10, color=INK2)
+fig.tight_layout(rect=[0, 0, 1, 0.93])
+fig.savefig("fig2_oxigeno.png", dpi=200)
+plt.close(fig)
+
+# ======================================================================
+# FIGURA 3 -- ESQUEMA DEL BIORREACTOR
+# ======================================================================
+fig, ax = plt.subplots(figsize=(7.6, 6.6))
+ax.set_aspect("equal"); ax.axis("off"); ax.grid(False)
+x0 = -D / 2
+ax.add_patch(Rectangle((x0, 0), D, H_tot, fill=False, ec=INK, lw=2))
+ax.add_patch(Rectangle((x0, 0), D, HL, fc=S1, alpha=0.12, ec="none"))
+ax.plot([x0, D / 2], [HL, HL], color=S1, lw=2)
+ax.add_patch(Rectangle((x0 - 0.16, 0.10), 0.16, HL - 0.10, fc=S3, alpha=0.18, ec=BASE, lw=1))
+ax.add_patch(Rectangle((D / 2, 0.10), 0.16, HL - 0.10, fc=S3, alpha=0.18, ec=BASE, lw=1))
+ax.text(-D / 2 - 0.30, HL / 2, "chaqueta", rotation=90, ha="center", va="center",
+        color=INK2, fontsize=9.5)
+ax.plot([0, 0], [0.10, H_tot + 0.55], color=INK, lw=2.5)
+for k in range(n_imp):
+    yi = 0.35 + k * (HL - 0.7) / (n_imp - 1)
+    ax.plot([-Di / 2, Di / 2], [yi, yi], color=INK, lw=5, solid_capstyle="butt")
+    ax.text(D / 2 + 0.22, yi, f"Rushton {k+1}", va="center", color=INK2, fontsize=9)
+ax.add_patch(Rectangle((-0.30, H_tot + 0.10), 0.60, 0.45, fc=GRID, ec=INK, lw=1.5))
+ax.text(0, H_tot + 0.33, "M", ha="center", va="center", fontweight="700", color=INK)
+ax.plot([-0.22, 0.22], [0.12, 0.12], color=S2, lw=3)
+ax.add_patch(FancyArrowPatch((-D / 2 - 0.75, 0.12), (-0.26, 0.12),
+                             arrowstyle="-|>", mutation_scale=14, color=S2, lw=1.6))
+ax.text(-D / 2 - 0.78, 0.12, f"aire enriquecido\n{Q_gas[i_pk]:.0f} Nm$^3$/h",
+        ha="right", va="center", color=S2, fontsize=9.5)
+ax.annotate("", xy=(x0, -0.40), xytext=(D / 2, -0.40),
+            arrowprops=dict(arrowstyle="<|-|>", color=INK2, lw=1.2))
+ax.text(0, -0.60, f"D = {D:.2f} m", ha="center", va="top", color=INK2, fontsize=10)
+ax.annotate("", xy=(D / 2 + 1.35, 0), xytext=(D / 2 + 1.35, HL),
+            arrowprops=dict(arrowstyle="<|-|>", color=S1, lw=1.2))
+ax.text(D / 2 + 1.45, HL / 2, f"H$_L$ = {HL:.2f} m\n{V_trab:.1f} m$^3$",
+        va="center", color=S1, fontsize=10, fontweight="bold")
+ax.annotate("", xy=(D / 2 + 2.95, 0), xytext=(D / 2 + 2.95, H_tot),
+            arrowprops=dict(arrowstyle="<|-|>", color=INK2, lw=1.2))
+ax.text(D / 2 + 3.05, H_tot / 2, f"H = {H_tot:.2f} m\n{V_nom:.1f} m$^3$ nominal",
+        va="center", color=INK2, fontsize=10)
+ax.set_title(f"Biorreactor de produccion: 10 m$^3$ utiles en un tanque de {V_nom:.0f} m$^3$",
+             color=INK, fontsize=12.5, fontweight="bold", loc="left", pad=14)
+ax.text(x0, H_tot + 1.05,
+        f"{N*60:.0f} rpm  |  {P_g/1000:.0f} kW gaseados ({PV_g/1000:.1f} kW/m$^3$)  |  "
+        f"punta de alabe {v_tip:.1f} m/s",
+        color=INK2, fontsize=10)
+ax.set_xlim(-D / 2 - 2.0, D / 2 + 4.6)
+ax.set_ylim(-1.1, H_tot + 1.5)
+fig.tight_layout()
+fig.savefig("fig3_biorreactor.png", dpi=200)
+plt.close(fig)
+
+# ======================================================================
+# FIGURA 4 -- PURIFICACION
+# ======================================================================
+nombres = [f[0] for f in filas]
+acum_pc = [f[5] for f in filas]
+AE_l = [f[3] for f in filas]
+idx = np.arange(len(filas))
+
+fig, axs = plt.subplots(2, 1, figsize=(9.6, 8.0), sharex=True,
+                        gridspec_kw={"height_ratios": [1, 1]})
+cols = [S1] + [S1] * 3 + [S3] * 3 + [S4] * 2
+b = axs[0].bar(idx, acum_pc, color=cols, width=0.62)
+for k, (bb, v) in enumerate(zip(b, acum_pc)):
+    axs[0].text(bb.get_x() + bb.get_width() / 2, v + 1.6, f"{v:.0f}",
+                ha="center", color=INK, fontsize=9.5, fontweight="bold")
+style(axs[0], "Actividad recuperada (acumulada)", "Rendimiento acumulado  (%)")
+axs[0].set_ylim(0, 112)
+axs[0].axhline(R_global, color=CRIT, lw=1.4, ls=(0, (5, 3)))
+axs[0].text(0.6, R_global + 3.5, f"rendimiento global  {R_global:.0f} %",
+            ha="left", color=CRIT, fontsize=10, fontweight="bold")
+from matplotlib.patches import Patch
+axs[0].legend(handles=[Patch(fc=S1, label="Recuperacion y extraccion"),
+                       Patch(fc=S3, label="Purificacion cromatografica"),
+                       Patch(fc=S4, label="Acondicionamiento final")],
+              loc="upper right", fontsize=9.5, ncol=3,
+              bbox_to_anchor=(1.0, 1.20), handlelength=1.2, columnspacing=1.4)
+
+axs[1].plot(idx, AE_l, color=S2, lw=2, marker="o", ms=7,
+            mfc=S2, mec=SURF, mew=1.6)
+for k, v in enumerate(AE_l):
+    if k in (0, 3, 4, 5, len(filas) - 1):
+        axs[1].annotate(f"{v:.0f}", (k, v), xytext=(0, 10),
+                        textcoords="offset points", ha="center",
+                        color=S2, fontsize=9.5, fontweight="bold")
+axs[1].set_yscale("log")
+style(axs[1], "Actividad especifica (pureza)", "AE  (U/mg proteina)")
+axs[1].set_xticks(idx)
+axs[1].set_xticklabels(nombres, rotation=32, ha="right", fontsize=9.5, color=INK2)
+fig.suptitle(f"El tren de purificacion conserva {R_global:.0f} % de la actividad y "
+             f"multiplica la pureza {filas[-1][6]:.0f} veces",
+             x=0.013, y=0.985, ha="left", fontsize=13.5, fontweight="bold", color=INK)
+fig.text(0.013, 0.952, "Las dos cromatografias concentran la perdida; tambien son "
+         "las que aportan casi todo el factor de purificacion",
+         ha="left", fontsize=10, color=INK2)
+fig.tight_layout(rect=[0, 0, 1, 0.92])
+fig.savefig("fig4_purificacion.png", dpi=200)
+plt.close(fig)
+
+print("\nFiguras generadas: fig1_cinetica.png, fig2_oxigeno.png, "
+      "fig3_biorreactor.png, fig4_purificacion.png")
